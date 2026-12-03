@@ -276,6 +276,7 @@ func reportShardingMetrics(
 	b.ReportMetric(avgBytes/semanticPerBatch, "bytes/semantic-series")
 	b.ReportMetric(plan.stats.avgTargets, "targets/batch")
 	b.ReportMetric(plan.stats.avgJobs, "jobs/batch")
+	b.ReportMetric(float64(plan.stats.maxShardSeries), "max-shard-series")
 	if avgSymbols > 0 {
 		b.ReportMetric(avgSymbols, "symbols/batch")
 	}

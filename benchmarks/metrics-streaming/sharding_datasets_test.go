@@ -358,24 +358,66 @@ func getDefaultFleetCycle(cycle int) ([]shardedSeries, []shardedSeries) {
 	return nhcb, classic
 }
 
-// computeShardKey mirrors QueueManager.StoreSeries in prometheus/prometheus#20687:
-// when shardByLabels is configured, hash those sorted label names via
-// Labels.HashForLabels; fall back to ref if none of the labels match.
-func computeShardKey(s shardedSeries, sortedShardLabels []string, scratch []byte) (uint64, []byte) {
-	if len(sortedShardLabels) == 0 {
-		return s.ref, scratch
+// shardGroup tracks bounded round-robin bucket assignment for one label-hash
+// group, mirroring QueueManager.shardGroups in prometheus/prometheus#20687
+// (commit af683a6fb).
+type shardGroup struct {
+	bucketID uint64
+	count    int
+}
+
+// shardRouter mirrors QueueManager.StoreSeries + computeShardKey in
+// prometheus/prometheus#20687: each unique series ref is assigned a shard key
+// once and cached across scrape cycles. Groups sharing a configured label hash
+// fill consecutive round-robin buckets capped at bucketSize (= max_samples_per_send)
+// series so small targets stay pinned while large groups stripe evenly across
+// all shards. Series lacking all configured labels fall back to ref.
+type shardRouter struct {
+	sortedLabels    []string
+	bucketSize      int
+	nextShardBucket uint64
+	shardGroups     map[uint64]shardGroup
+	seriesShardKeys map[uint64]uint64
+	hashBuf         []byte
+}
+
+func newShardRouter(mode shardingMode, bucketSize int) *shardRouter {
+	if len(mode.shardByLabels) == 0 {
+		return &shardRouter{}
 	}
-	hasAny := false
-	for _, name := range sortedShardLabels {
-		if s.ts.seriesLabels.Has(name) {
-			hasAny = true
-			break
-		}
+	sorted := slices.Clone(mode.shardByLabels)
+	slices.Sort(sorted)
+	return &shardRouter{
+		sortedLabels:    sorted,
+		bucketSize:      bucketSize,
+		shardGroups:     make(map[uint64]shardGroup),
+		seriesShardKeys: make(map[uint64]uint64),
 	}
-	if !hasAny {
-		return s.ref, scratch
+}
+
+func (r *shardRouter) shardKey(s shardedSeries) uint64 {
+	if r.seriesShardKeys == nil {
+		return s.ref
 	}
-	return s.ts.seriesLabels.HashForLabels(scratch, sortedShardLabels...)
+	if sk, ok := r.seriesShardKeys[s.ref]; ok {
+		return sk
+	}
+	var h uint64
+	h, r.hashBuf = s.ts.seriesLabels.HashForLabels(r.hashBuf, r.sortedLabels...)
+	if len(r.hashBuf) == 0 {
+		r.seriesShardKeys[s.ref] = s.ref
+		return s.ref
+	}
+	g, ok := r.shardGroups[h]
+	if !ok || g.count >= r.bucketSize {
+		g.bucketID = r.nextShardBucket
+		r.nextShardBucket++
+		g.count = 0
+	}
+	g.count++
+	r.shardGroups[h] = g
+	r.seriesShardKeys[s.ref] = g.bucketID
+	return g.bucketID
 }
 
 type shardBatch struct {
@@ -385,15 +427,16 @@ type shardBatch struct {
 }
 
 type shardingLocalityStats struct {
-	activeShards int
-	totalBatches int
-	avgTargets   float64
-	avgJobs      float64
+	activeShards   int
+	maxShardSeries int
+	totalBatches   int
+	avgTargets     float64
+	avgJobs        float64
 }
 
-// partitionFleetAcrossShards routes series onto numShards using mode, slices
-// each shard into batchSize batches, and returns both per-shard batch streams
-// (needed by stateful OTAP) and round-robin interleaved batches across shards.
+// partitionFleetAcrossShards routes series onto numShards using mode's bounded
+// round-robin striping, slices each shard into batchSize batches, and returns
+// both per-shard batch streams and round-robin interleaved batches across shards.
 func partitionFleetAcrossShards(
 	fleet []shardedSeries,
 	numShards int,
@@ -401,15 +444,11 @@ func partitionFleetAcrossShards(
 	mode shardingMode,
 	cycle int,
 ) (perShard [][]shardBatch, interleaved []shardBatch, stats shardingLocalityStats) {
-	sortedLabels := slices.Clone(mode.shardByLabels)
-	slices.Sort(sortedLabels)
+	router := newShardRouter(mode, batchSize)
 
 	buckets := make([][]timeSeries, numShards)
-	var scratch []byte
 	for _, s := range fleet {
-		var sk uint64
-		sk, scratch = computeShardKey(s, sortedLabels, scratch)
-		idx := int(sk % uint64(numShards))
+		idx := int(router.shardKey(s) % uint64(numShards))
 		buckets[idx] = append(buckets[idx], s.ts)
 	}
 
@@ -420,6 +459,9 @@ func partitionFleetAcrossShards(
 			continue
 		}
 		stats.activeShards++
+		if len(bucket) > stats.maxShardSeries {
+			stats.maxShardSeries = len(bucket)
+		}
 		for start := 0; start < len(bucket); start += batchSize {
 			end := min(start+batchSize, len(bucket))
 			b := shardBatch{shardID: shardID, cycle: cycle, series: bucket[start:end]}
@@ -475,9 +517,9 @@ type shardStreamPlan struct {
 }
 
 // buildShardedStreams simulates continuous per-shard batching across multiple
-// scrape cycles so every emitted batch has exactly batchSize series (avoiding
-// partial-tail distortion across sharding modes) and every active shard has
-// both warmup batches and steady-state batches for stateful OTAP streaming.
+// scrape cycles using prometheus/prometheus#20687's bounded round-robin
+// striping so every emitted batch has exactly batchSize series and every active
+// shard has both warmup batches and steady-state batches for stateful OTAP.
 func buildShardedStreams(
 	cfg fleetConfig,
 	batchSize int,
@@ -494,12 +536,11 @@ func buildShardedStreams(
 		warmupBatchesPerShard = 1
 	}
 
-	sortedLabels := slices.Clone(mode.shardByLabels)
-	slices.Sort(sortedLabels)
+	router := newShardRouter(mode, batchSize)
 
 	shardBufs := make([][]timeSeries, cfg.numShards)
 	allPerShard := make([][]shardBatch, cfg.numShards)
-	var scratch []byte
+	cycle0Counts := make([]int, cfg.numShards)
 
 	for cycle := range numCycles {
 		var nhcbFleet, classicFleet []shardedSeries
@@ -513,9 +554,10 @@ func buildShardedStreams(
 			fleet = classicFleet
 		}
 		for _, s := range fleet {
-			var sk uint64
-			sk, scratch = computeShardKey(s, sortedLabels, scratch)
-			idx := int(sk % uint64(cfg.numShards))
+			idx := int(router.shardKey(s) % uint64(cfg.numShards))
+			if cycle == 0 {
+				cycle0Counts[idx]++
+			}
 			shardBufs[idx] = append(shardBufs[idx], s.ts)
 			if len(shardBufs[idx]) == batchSize {
 				batchCopy := make([]timeSeries, batchSize)
@@ -539,6 +581,11 @@ func buildShardedStreams(
 	}
 	if classic {
 		plan.semanticRatio = float64(cfg.nhcbSeriesPerTarget()) / float64(cfg.classicSeriesPerTarget())
+	}
+	for _, n := range cycle0Counts {
+		if n > plan.stats.maxShardSeries {
+			plan.stats.maxShardSeries = n
+		}
 	}
 
 	var totalTargets, totalJobs, maxSteady int
@@ -840,9 +887,11 @@ func TestShardingFleetLocality(t *testing.T) {
 				totalNames += len(names)
 			}
 			avgNames := float64(totalNames) / float64(len(plan.steadyInterleaved))
-			t.Logf("batch=%d sharding=%-12s activeShards=%d steadyBatches=%d targets/batch=%.1f jobs/batch=%.1f metrics/batch=%.1f",
-				batchSize, mode.name, plan.stats.activeShards, len(plan.steadyInterleaved), plan.stats.avgTargets, plan.stats.avgJobs, avgNames)
+			t.Logf("batch=%d sharding=%-12s activeShards=%d maxShardSeries=%d steadyBatches=%d targets/batch=%.1f jobs/batch=%.1f metrics/batch=%.1f",
+				batchSize, mode.name, plan.stats.activeShards, plan.stats.maxShardSeries, len(plan.steadyInterleaved), plan.stats.avgTargets, plan.stats.avgJobs, avgNames)
 			testutil.Assert(t, avgNames >= 28.0, fmt.Sprintf("expected >=28 metric families per batch for batch=%d sharding=%s, got %.1f", batchSize, mode.name, avgNames))
+			// Bounded round-robin striping activates all 20 shards across every mode.
+			testutil.Equals(t, defaultShardingFleet.numShards, plan.stats.activeShards)
 		}
 	}
 }
